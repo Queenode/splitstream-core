@@ -238,16 +238,24 @@ report is triaged as soon as it arrives, not on the normal 48h clock.
    If deposits might be redirected, also pause them as in
    [incident response](#incident-response).
 4. **Build the corrected root.** Produce the corrected manifest, its Merkle
-   root and its `total_amount`. Have a second maintainer check it: there is no
-   second replacement.
+   root and its `total_amount`, using the
+   [frozen leaf format](CONTRIBUTING.md#merkle-leaf-format--frozen) — a root
+   built any other way makes every proof fail. Have a second maintainer check
+   it: there is no second replacement. Re-read `get_cycle_info` right before
+   submitting to confirm `claims_started` is still `false`.
 5. **Replace the root.** The admin calls
    `challenge_and_replace_root(cycle_id, new_root, new_total_amount)`. On
    success the contract emits `cycle_root_replaced`, sets `replaced = true` and
    keeps the original `posted_at`.
-6. **Verify.** Call `get_cycle_info(cycle_id)` again and confirm the new root,
-   the new total and `replaced = true`. Publish the corrected manifest so
-   contributors' proofs are built against the new root.
-7. **If the call failed**, use the decision matrix below.
+6. **Verify.** Confirm the transaction emitted
+   `cycle_root_replaced(cycle_id, new_root, new_total_amount)`. Call
+   `get_cycle_info(cycle_id)` again and confirm the new root, the new total,
+   `replaced = true`, and that `posted_at` is unchanged from step 1.
+7. **Notify contributors.** Publish the corrected manifest and say that proofs
+   built for the old root now fail with `InvalidProof` (7), so clients must
+   rebuild them. Tell contributors when claims open (`posted_at` plus the
+   window, unchanged by the replacement).
+8. **If the call failed**, use the decision matrix below.
 
 ### Decision matrix
 
