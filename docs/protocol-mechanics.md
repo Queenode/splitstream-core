@@ -539,10 +539,11 @@ The root is locked by the first successful claim.
 **Fixed basis-point waterfalls** — recurring team/community/reserve splits. The
 admin calls `configure_fixed_shares` (admin auth) with a share list whose basis
 points sum to exactly 10 000, or it is rejected with `InvalidShareTotal`.
-Distributions are triggered by the oracle via `distribute_fixed` (oracle auth)
-or manually by the admin via `admin_distribute_fixed` (admin auth). Both credit
-each recipient `amount * bps / 10_000` to their pull-payment balance and emit
-one event per recipient; they share one internal body and cannot drift. An
+Distributions are triggered with `distribute_fixed(caller, amount)`, where
+`caller` is the oracle (the automated trigger) or the admin (a manual
+distribution) and must authorize the call; any other address is rejected with
+`Unauthorized`. Either way it credits each recipient `amount * bps / 10_000` to
+their pull-payment balance and emits one event per recipient. An
 empty share list makes a distribution a no-op.
 
 **Linear vesting streams** — maintainer retention rewards. The admin calls

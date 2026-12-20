@@ -21,7 +21,8 @@ use crate::merkle::{hash_pair, leaf_hash, verify_proof};
 use crate::sweep::{MIN_SWEEP_TIMELOCK_SECS, SWEEP_TIMELOCK_SECS};
 use crate::types::{
     DEFAULT_CHALLENGE_WINDOW_SECS as CHALLENGE_WINDOW_SECS, EVENT_DEPOSIT,
-    EVENT_DEPOSITS_PAUSED_CHANGED, EVENT_FIXED_SHARES_CONFIGURED, EVENT_VESTING_CREATED,
+    EVENT_DEPOSITS_PAUSED_CHANGED, EVENT_FIXED_DISTRIBUTED, EVENT_FIXED_SHARES_CONFIGURED,
+    EVENT_VESTING_CREATED,
 };
 use crate::{SplitStreamVault, SplitStreamVaultClient, SweepRequestData};
 
@@ -694,13 +695,13 @@ mod fixed_vesting_sweep {
             (t.contract_id.clone(), 2_000_u32),
         ];
         t.client().configure_fixed_shares(&shares);
-        t.client().distribute_fixed(&1_000);
+        t.client().distribute_fixed(&t.oracle, &1_000);
         assert_eq!(t.client().get_balance(&t.admin), 500);
         assert_eq!(t.client().get_balance(&t.oracle), 300);
         assert_eq!(t.client().get_balance(&t.contract_id), 200);
 
         // Rounding truncates toward zero per recipient (integer math only).
-        t.client().distribute_fixed(&9);
+        t.client().distribute_fixed(&t.oracle, &9);
         assert_eq!(t.client().get_balance(&t.admin), 504);
         assert_eq!(t.client().get_balance(&t.oracle), 302);
         assert_eq!(t.client().get_balance(&t.contract_id), 201);
@@ -710,18 +711,18 @@ mod fixed_vesting_sweep {
     fn distribute_fixed_rejects_nonpositive_amount() {
         let t = setup();
         assert_eq!(
-            t.client().try_distribute_fixed(&0),
+            t.client().try_distribute_fixed(&t.oracle, &0),
             Err(Ok(SplitStreamError::InvalidAmount))
         );
-        // The admin twin shares the same validation (same internal body).
+        // The admin path shares the same validation (same internal body).
         assert_eq!(
-            t.client().try_admin_distribute_fixed(&0),
+            t.client().try_distribute_fixed(&t.admin, &0),
             Err(Ok(SplitStreamError::InvalidAmount))
         );
     }
 
     #[test]
-    fn admin_distribute_fixed_credits_basis_point_shares() {
+    fn distribute_fixed_by_admin_credits_basis_point_shares() {
         let t = setup();
         let shares = vec![
             &t.env,
@@ -730,14 +731,14 @@ mod fixed_vesting_sweep {
             (t.contract_id.clone(), 2_000_u32),
         ];
         t.client().configure_fixed_shares(&shares);
-        t.client().admin_distribute_fixed(&1_000);
+        t.client().distribute_fixed(&t.admin, &1_000);
         assert_eq!(t.client().get_balance(&t.admin), 500);
         assert_eq!(t.client().get_balance(&t.oracle), 300);
         assert_eq!(t.client().get_balance(&t.contract_id), 200);
 
         // Rounding truncates toward zero per recipient (integer math only),
         // exactly as on the oracle path.
-        t.client().admin_distribute_fixed(&9);
+        t.client().distribute_fixed(&t.admin, &9);
         assert_eq!(t.client().get_balance(&t.admin), 504);
         assert_eq!(t.client().get_balance(&t.oracle), 302);
         assert_eq!(t.client().get_balance(&t.contract_id), 201);
@@ -749,7 +750,7 @@ mod fixed_vesting_sweep {
         fund_vault(&t, 10_000); // admin deposits their entire minted balance
         let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
         t.client().configure_fixed_shares(&shares);
-        t.client().distribute_fixed(&2_000);
+        t.client().distribute_fixed(&t.oracle, &2_000);
         t.client().withdraw(&t.admin);
         // The 10_000 deposit went to the vault; the 2_000 distribution is
         // what comes back out on withdrawal.
@@ -1074,7 +1075,7 @@ mod fixed_vesting_sweep {
         t.client().configure_fixed_shares(&shares);
 
         t.env.cost_estimate().budget().reset_tracker();
-        t.client().distribute_fixed(&1_000_000);
+        t.client().distribute_fixed(&t.oracle, &1_000_000);
         let cpu = t.env.cost_estimate().budget().cpu_instruction_cost();
         let mem = t.env.cost_estimate().budget().memory_bytes_cost();
         // Measured cost of distributing to MAX_FIXED_SHARES = 32 recipients
@@ -1620,7 +1621,7 @@ mod solvency {
         fund_vault(&t, 10_000);
         let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
         t.client().configure_fixed_shares(&shares);
-        t.client().distribute_fixed(&1_000);
+        t.client().distribute_fixed(&t.oracle, &1_000);
 
         assert_eq!(t.client().get_total_credited(), 1_000);
         assert_eq!(t.client().get_vesting_reserved(), 0);
@@ -1717,7 +1718,7 @@ mod liabilities {
         // Credited side: a fixed distribution and a Merkle claim.
         let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
         client.configure_fixed_shares(&shares);
-        client.distribute_fixed(&1_000);
+        client.distribute_fixed(&t.oracle, &1_000);
 
         let (root, claims) = build_manifest(&t.env, &[(t.oracle.clone(), 500)]);
         client.post_cycle_root(&1, &root, &500);
@@ -1895,56 +1896,137 @@ mod auth {
         client.challenge_and_replace_root(&1, &new_root, &2_000);
     }
 
-    #[test]
-    fn distribute_fixed_requires_oracle() {
-        let (env, client, admin, oracle) = auth_env();
-        let contract_id = client.address.clone();
-        let shares = vec![&env, (admin.clone(), 10_000_u32)];
+    /// Configure a single 100% share to `admin` under explicit auth mocks.
+    fn configure_single_share(env: &Env, client: &SplitStreamVaultClient, admin: &Address) {
+        let shares = vec![env, (admin.clone(), 10_000_u32)];
         mock_one(
-            &env,
-            &contract_id,
-            &admin,
+            env,
+            &client.address,
+            admin,
             "configure_fixed_shares",
-            (shares.clone(),).into_val(&env),
+            (shares.clone(),).into_val(env),
         );
         client.configure_fixed_shares(&shares);
-
-        let args: Vec<Val> = (1_000_i128,).into_val(&env);
-        mock_one(&env, &contract_id, &admin, "distribute_fixed", args.clone());
-        assert!(client.try_distribute_fixed(&1_000).is_err());
-        mock_one(&env, &contract_id, &oracle, "distribute_fixed", args);
-        client.distribute_fixed(&1_000);
     }
 
     #[test]
-    fn admin_distribute_fixed_requires_admin_not_oracle() {
+    fn distribute_fixed_accepts_admin_or_oracle_and_rejects_others() {
         let (env, client, admin, oracle) = auth_env();
         let contract_id = client.address.clone();
-        let shares = vec![&env, (admin.clone(), 10_000_u32)];
+        configure_single_share(&env, &client, &admin);
+
+        // A third party is rejected outright, even with its own signature.
+        let third = Address::generate(&env);
+        mock_one(
+            &env,
+            &contract_id,
+            &third,
+            "distribute_fixed",
+            (third.clone(), 1_000_i128).into_val(&env),
+        );
+        assert_eq!(
+            client.try_distribute_fixed(&third, &1_000),
+            Err(Ok(SplitStreamError::Unauthorized))
+        );
+        assert_eq!(client.get_balance(&admin), 0);
+
+        // The admin's own auth authorizes it.
         mock_one(
             &env,
             &contract_id,
             &admin,
-            "configure_fixed_shares",
-            (shares.clone(),).into_val(&env),
+            "distribute_fixed",
+            (admin.clone(), 1_000_i128).into_val(&env),
         );
-        client.configure_fixed_shares(&shares);
+        client.distribute_fixed(&admin, &1_000);
+        assert_eq!(client.get_balance(&admin), 1_000);
 
-        // Oracle's auth must not authorize the admin-gated function.
-        let args: Vec<Val> = (1_000_i128,).into_val(&env);
+        // So does the oracle's.
         mock_one(
             &env,
             &contract_id,
             &oracle,
-            "admin_distribute_fixed",
-            args.clone(),
+            "distribute_fixed",
+            (oracle.clone(), 1_000_i128).into_val(&env),
         );
-        assert!(client.try_admin_distribute_fixed(&1_000).is_err());
+        client.distribute_fixed(&oracle, &1_000);
+        assert_eq!(client.get_balance(&admin), 2_000);
+    }
 
-        // Admin's auth authorizes it.
-        mock_one(&env, &contract_id, &admin, "admin_distribute_fixed", args);
-        client.admin_distribute_fixed(&1_000);
-        assert_eq!(client.get_balance(&admin), 1_000);
+    #[test]
+    fn distribute_fixed_requires_the_named_callers_own_signature() {
+        let (env, client, admin, oracle) = auth_env();
+        let contract_id = client.address.clone();
+        configure_single_share(&env, &client, &admin);
+
+        // Naming the admin while only the oracle signs fails auth...
+        mock_one(
+            &env,
+            &contract_id,
+            &oracle,
+            "distribute_fixed",
+            (admin.clone(), 1_000_i128).into_val(&env),
+        );
+        assert!(client.try_distribute_fixed(&admin, &1_000).is_err());
+
+        // ...and naming the oracle while only the admin signs fails too.
+        mock_one(
+            &env,
+            &contract_id,
+            &admin,
+            "distribute_fixed",
+            (oracle.clone(), 1_000_i128).into_val(&env),
+        );
+        assert!(client.try_distribute_fixed(&oracle, &1_000).is_err());
+
+        // A third party naming the oracle cannot borrow its role either.
+        let third = Address::generate(&env);
+        mock_one(
+            &env,
+            &contract_id,
+            &third,
+            "distribute_fixed",
+            (oracle.clone(), 1_000_i128).into_val(&env),
+        );
+        assert!(client.try_distribute_fixed(&oracle, &1_000).is_err());
+        assert_eq!(client.get_balance(&admin), 0);
+    }
+
+    #[test]
+    fn distribute_fixed_emits_the_same_events_for_admin_and_oracle() {
+        for as_admin in [true, false] {
+            let (env, client, admin, oracle) = auth_env();
+            env.mock_all_auths();
+            let r1 = Address::generate(&env);
+            let r2 = Address::generate(&env);
+            let shares = vec![&env, (r1.clone(), 7_000_u32), (r2.clone(), 3_000_u32)];
+            client.configure_fixed_shares(&shares);
+
+            let caller = if as_admin { admin } else { oracle };
+            client.distribute_fixed(&caller, &1_001);
+
+            // Same share math and one `fixed_distributed` per recipient,
+            // whichever role triggered it; nothing names the caller.
+            let event = |to: &Address, share: i128| {
+                (
+                    client.address.clone(),
+                    (
+                        Symbol::new(&env, EVENT_FIXED_DISTRIBUTED),
+                        to.clone(),
+                        share,
+                    )
+                        .into_val(&env),
+                    ().into_val(&env),
+                )
+            };
+            assert_eq!(
+                env.events().all().filter_by_contract(&client.address),
+                vec![&env, event(&r1, 700), event(&r2, 300)],
+                "as_admin = {as_admin}"
+            );
+            assert_eq!(client.get_balance(&r1), 700);
+            assert_eq!(client.get_balance(&r2), 300);
+        }
     }
 
     #[test]
@@ -2092,7 +2174,7 @@ mod auth {
         );
         client.post_cycle_root(&1, &root, &100);
 
-        // The old oracle's distribute_fixed auth fails; the new oracle's works.
+        // The old oracle is no longer accepted; the new oracle is.
         let shares = vec![&env, (admin.clone(), 10_000_u32)];
         mock_one(
             &env,
@@ -2102,23 +2184,25 @@ mod auth {
             (shares.clone(),).into_val(&env),
         );
         client.configure_fixed_shares(&shares);
-        let dist_args: Vec<Val> = (100_i128,).into_val(&env);
         mock_one(
             &env,
             &contract_id,
             &oracle,
             "distribute_fixed",
-            dist_args.clone(),
+            (oracle.clone(), 100_i128).into_val(&env),
         );
-        assert!(client.try_distribute_fixed(&100).is_err());
+        assert_eq!(
+            client.try_distribute_fixed(&oracle, &100),
+            Err(Ok(SplitStreamError::Unauthorized))
+        );
         mock_one(
             &env,
             &contract_id,
             &new_oracle,
             "distribute_fixed",
-            dist_args,
+            (new_oracle.clone(), 100_i128).into_val(&env),
         );
-        client.distribute_fixed(&100);
+        client.distribute_fixed(&new_oracle, &100);
         assert_eq!(client.get_balance(&admin), 100);
     }
 
@@ -2446,7 +2530,7 @@ mod cycle_root_and_ttl {
         let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
         client.configure_fixed_shares(&shares);
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
-        client.distribute_fixed(&100);
+        client.distribute_fixed(&t.oracle, &100);
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
 
         client.create_vesting(&t.admin, &100, &10);

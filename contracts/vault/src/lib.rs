@@ -282,17 +282,17 @@ impl SplitStreamVault {
         fixed_split::configure_fixed_shares(&env, &shares)
     }
 
-    /// Distribute `amount` to fixed-share recipients (oracle-gated — the
-    /// cycle-automated trigger).
-    pub fn distribute_fixed(env: Env, amount: i128) -> Result<(), SplitStreamError> {
-        fixed_split::distribute_fixed(&env, amount)
-    }
-
-    /// Distribute `amount` to fixed-share recipients (admin-gated — a manual
-    /// trigger for maintainers without the oracle key). Same body and event
-    /// emissions as `distribute_fixed`; only the authorization differs.
-    pub fn admin_distribute_fixed(env: Env, amount: i128) -> Result<(), SplitStreamError> {
-        fixed_split::admin_distribute_fixed(&env, amount)
+    /// Distribute `amount` to fixed-share recipients. `caller` must be the
+    /// admin (manual trigger) or the oracle (cycle-automated trigger) and must
+    /// authorize the call; any other address gets `Unauthorized`. Replaces
+    /// the former oracle-only `distribute_fixed(amount)` and admin-only
+    /// `admin_distribute_fixed(amount)` pair (issue #1).
+    pub fn distribute_fixed(
+        env: Env,
+        caller: Address,
+        amount: i128,
+    ) -> Result<(), SplitStreamError> {
+        fixed_split::distribute_fixed(&env, &caller, amount)
     }
 
     /// Create (or re-create) a linear vesting schedule for a contributor,
@@ -378,7 +378,7 @@ impl SplitStreamVault {
     /// Rotate the oracle (CI relay) key. Admin-gated: the admin authorizes the
     /// change, the new oracle is stored, the instance TTL is bumped and
     /// `oracle_changed(old_oracle, new_oracle)` is emitted. The old oracle's
-    /// `post_cycle_root` and `distribute_fixed` calls fail auth immediately;
+    /// `post_cycle_root` and `distribute_fixed` calls fail immediately;
     /// existing cycles, balances, vesting and sweep state are untouched.
     pub fn set_oracle(env: Env, new_oracle: Address) -> Result<(), SplitStreamError> {
         let admin = storage::get_admin(&env)?;
