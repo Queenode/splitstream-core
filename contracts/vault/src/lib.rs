@@ -47,9 +47,10 @@ use soroban_sdk::{
 };
 
 pub use crate::errors::SplitStreamError;
+pub use crate::merkle::MAX_PROOF_LEN;
 use crate::types::*;
 pub use crate::types::{
-    AvailableFundsBreakdown, ClaimContext, ContractMetadata, CycleInfo, Liabilities,
+    AvailableFundsBreakdown, ClaimContext, ClaimStatus, ContractMetadata, CycleInfo, Liabilities,
     SweepRequestData, VestingData,
 };
 
@@ -282,9 +283,17 @@ impl SplitStreamVault {
         fixed_split::configure_fixed_shares(&env, &shares)
     }
 
+    /// Configure (or clear, with `None`) the dust sink that receives
+    /// fixed-split integer-division remainders (admin-gated).
+    pub fn set_dust_sink(env: Env, sink: Option<Address>) -> Result<(), SplitStreamError> {
+        fixed_split::set_dust_sink(&env, sink)
+    }
+
     /// Distribute `amount` to fixed-share recipients. `caller` must be the
     /// admin (manual trigger) or the oracle (cycle-automated trigger) and must
-    /// authorize the call; any other address gets `Unauthorized`. Replaces
+    /// authorize the call; any other address gets `Unauthorized`. When a dust
+    /// sink is configured, the integer-division remainder is credited to it
+    /// instead of staying free in the vault. Replaces
     /// the former oracle-only `distribute_fixed(amount)` and admin-only
     /// `admin_distribute_fixed(amount)` pair (issue #1).
     pub fn distribute_fixed(
@@ -539,6 +548,32 @@ impl SplitStreamVault {
             claims_open,
             claimed: storage::get_cycle_claimed(&env, cycle_id, &contributor),
             balance: storage::get_balance(&env, &contributor),
+        }
+    }
+
+    /// Composite claim snapshot for one contributor and cycle: whether the
+    /// cycle is posted, whether this contributor already claimed, their
+    /// credited amount (pull-payment balance), whether claims are open and the
+    /// deadline (`posted_at + CHALLENGE_WINDOW_SECS`). An unposted cycle is
+    /// reported explicitly as `cycle_posted = false`, `claims_open = false`
+    /// and `deadline = 0`. Read-only: no storage writes, no TTL bump and no
+    /// event.
+    pub fn get_claim_status(env: Env, contributor: Address, cycle_id: u64) -> ClaimStatus {
+        let info = storage::get_cycle_info(&env, cycle_id);
+        let window = storage::get_challenge_window_secs(&env);
+        let (cycle_posted, claims_open, deadline) = match info {
+            Some(c) => {
+                let elapsed = env.ledger().timestamp().saturating_sub(c.posted_at);
+                (true, elapsed >= window, c.posted_at.saturating_add(window))
+            }
+            None => (false, false, 0),
+        };
+        ClaimStatus {
+            cycle_posted,
+            claimed: storage::get_cycle_claimed(&env, cycle_id, &contributor),
+            credited_amount: storage::get_balance(&env, &contributor),
+            claims_open,
+            deadline,
         }
     }
 

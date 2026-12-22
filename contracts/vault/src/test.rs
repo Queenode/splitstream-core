@@ -17,14 +17,14 @@ use soroban_sdk::{
 
 use crate::errors::SplitStreamError;
 use crate::fixed_split::MAX_FIXED_SHARES;
-use crate::merkle::{hash_pair, leaf_hash, verify_proof};
+use crate::merkle::{hash_pair, leaf_hash, verify_proof, MAX_PROOF_LEN};
 use crate::sweep::{MIN_SWEEP_TIMELOCK_SECS, SWEEP_TIMELOCK_SECS};
 use crate::types::{
     DEFAULT_CHALLENGE_WINDOW_SECS as CHALLENGE_WINDOW_SECS, EVENT_DEPOSIT,
     EVENT_DEPOSITS_PAUSED_CHANGED, EVENT_FIXED_DISTRIBUTED, EVENT_FIXED_SHARES_CONFIGURED,
     EVENT_VESTING_CREATED,
 };
-use crate::{SplitStreamVault, SplitStreamVaultClient, SweepRequestData};
+use crate::{ClaimStatus, SplitStreamVault, SplitStreamVaultClient, SweepRequestData};
 
 /// Test fixture: an initialized vault backed by a mintable SAC.
 ///
@@ -453,7 +453,162 @@ mod merkle_tests {
         assert_eq!(root, leaf_hash(&env, &a, 100));
         assert!(claims[0].2.is_empty());
     }
+
+    #[test]
+    fn proof_length_is_capped_at_max_proof_len() {
+        let env = Env::default();
+        let leaf = BytesN::from_array(&env, &[0x01; 32]);
+        let sibling = BytesN::from_array(&env, &[0x02; 32]);
+
+        // A chain of exactly MAX_PROOF_LEN siblings is accepted: build its
+        // root with the same sorted-pair convention and verify it.
+        let mut proof = Vec::new(&env);
+        let mut root = leaf.clone();
+        for _ in 0..MAX_PROOF_LEN {
+            proof.push_back(sibling.clone());
+            root = hash_pair(&env, &root, &sibling);
+        }
+        assert!(verify_proof(&env, &leaf, &proof, &root));
+
+        // One sibling over the cap is rejected before any hashing happens.
+        proof.push_back(sibling.clone());
+        assert!(!verify_proof(&env, &leaf, &proof, &root));
+    }
+
+    #[test]
+    fn claim_rejects_proof_longer_than_max_proof_len() {
+        let t = setup();
+        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
+        t.client().post_cycle_root(&1, &root, &100);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Exactly MAX_PROOF_LEN elements passes the cap and fails verification
+        // on content (not on length).
+        let mut at_cap = Vec::new(&t.env);
+        for _ in 0..MAX_PROOF_LEN {
+            at_cap.push_back(BytesN::from_array(&t.env, &[0xAB; 32]));
+        }
+        assert_eq!(
+            t.client().try_credit_claim(&t.admin, &1, &100, &at_cap),
+            Err(Ok(SplitStreamError::InvalidProof))
+        );
+
+        // MAX_PROOF_LEN + 1 elements is rejected with InvalidProof before the
+        // hashing loop.
+        let mut over_cap = at_cap.clone();
+        over_cap.push_back(BytesN::from_array(&t.env, &[0xAB; 32]));
+        assert_eq!(
+            t.client().try_credit_claim(&t.admin, &1, &100, &over_cap),
+            Err(Ok(SplitStreamError::InvalidProof))
+        );
+
+        // A valid proof still works after the rejected attempts.
+        t.client()
+            .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
+        assert_eq!(t.client().get_balance(&t.admin), 100);
+    }
 }
+mod claim_status {
+    use super::*;
+
+    #[test]
+    fn unposted_cycle_reports_explicit_empty_status() {
+        let t = setup();
+        assert_eq!(
+            t.client().get_claim_status(&t.admin, &7),
+            ClaimStatus {
+                cycle_posted: false,
+                claimed: false,
+                credited_amount: 0,
+                claims_open: false,
+                deadline: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn closed_open_and_claimed_states_match_cycle_info() {
+        let t = setup();
+        let posted_at = 1_000_000_u64;
+        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
+        t.env.ledger().set_timestamp(posted_at);
+        t.client().post_cycle_root(&1, &root, &100);
+
+        // Closed: one second before the 24h challenge window elapses.
+        t.env
+            .ledger()
+            .set_timestamp(posted_at + CHALLENGE_WINDOW_SECS - 1);
+        assert_eq!(
+            t.client().get_claim_status(&t.admin, &1),
+            ClaimStatus {
+                cycle_posted: true,
+                claimed: false,
+                credited_amount: 0,
+                claims_open: false,
+                deadline: posted_at + CHALLENGE_WINDOW_SECS,
+            }
+        );
+
+        // Open: exactly at the window boundary.
+        t.env
+            .ledger()
+            .set_timestamp(posted_at + CHALLENGE_WINDOW_SECS);
+        let status = t.client().get_claim_status(&t.admin, &1);
+        assert!(status.cycle_posted);
+        assert!(status.claims_open);
+        assert!(!status.claimed);
+        assert_eq!(status.credited_amount, 0);
+        assert_eq!(status.deadline, posted_at + CHALLENGE_WINDOW_SECS);
+
+        // Claimed: flag and credited amount reflect the credit.
+        t.client()
+            .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
+        assert_eq!(
+            t.client().get_claim_status(&t.admin, &1),
+            ClaimStatus {
+                cycle_posted: true,
+                claimed: true,
+                credited_amount: 100,
+                claims_open: true,
+                deadline: posted_at + CHALLENGE_WINDOW_SECS,
+            }
+        );
+
+        // Another contributor sees the same cycle state without the claim.
+        let other = Address::generate(&t.env);
+        let status = t.client().get_claim_status(&other, &1);
+        assert!(status.cycle_posted);
+        assert!(status.claims_open);
+        assert!(!status.claimed);
+        assert_eq!(status.credited_amount, 0);
+    }
+
+    #[test]
+    fn get_claim_status_is_read_only() {
+        let t = setup();
+        let (root, _) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
+        t.client().post_cycle_root(&1, &root, &100);
+        let ttl = || {
+            t.env
+                .as_contract(&t.contract_id, || t.env.storage().instance().get_ttl())
+        };
+        let ttl_before = ttl();
+
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+        let _status = t.client().get_claim_status(&t.admin, &1);
+
+        // No TTL bump and no event: the view only reads storage.
+        assert_eq!(ttl(), ttl_before);
+        assert!(t
+            .env
+            .events()
+            .all()
+            .filter_by_contract(&t.contract_id)
+            .events()
+            .is_empty());
+    }
+}
+
 mod challenge_window {
     use super::*;
 
@@ -1132,6 +1287,36 @@ mod fixed_vesting_sweep {
     }
 
     #[test]
+    fn sweep_to_vault_address_is_rejected() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+        // Requesting a sweep to the vault's own address is explicitly rejected.
+        assert_eq!(
+            t.client().try_request_sweep(&t.contract_id, &1_000),
+            Err(Ok(SplitStreamError::InvalidAmount))
+        );
+        // No request is pending after the rejection.
+        assert_eq!(
+            t.client().try_execute_sweep(),
+            Err(Ok(SplitStreamError::NoSweepPending))
+        );
+        // No event was emitted for the rejected sweep to vault.
+        let events = t.env.events().all().filter_by_contract(&t.contract_id);
+        assert!(events.events().is_empty());
+        // A subsequent normal request (to a different address) works fine.
+        t.env.ledger().set_timestamp(1_000_000);
+        t.client().request_sweep(&t.oracle, &2_500);
+        t.env
+            .ledger()
+            .set_timestamp(1_000_000 + SWEEP_TIMELOCK_SECS);
+        t.client().execute_sweep();
+        assert_eq!(t.token_balance(&t.oracle), 2_500);
+    }
+}
+mod sweep_status {
+    use super::*;
+
+    #[test]
     fn next_sweep_at_is_none_without_a_pending_request() {
         let t = setup();
         assert_eq!(t.client().get_next_sweep_at(), None);
@@ -1691,6 +1876,153 @@ mod solvency {
         assert_eq!(t.client().get_total_credited(), 100);
     }
 }
+mod cycle_independence {
+    use super::*;
+
+    /// Test that cycles are truly independent and do not share state except
+    /// for the global contributor balance and total liability accumulators.
+    /// A missing cycle id in a storage key would make cycles collide; this
+    /// test proves they do not.
+    #[test]
+    fn independent_cycles_cannot_affect_each_others_balances() {
+        let t = setup();
+        fund_vault(&t, 100_000);
+
+        // Set up three distinct cycles with different amounts and manifests.
+        let (root1, claims1) = build_manifest(&t.env, &[(t.admin.clone(), 1_000)]);
+        let (root2, claims2) = build_manifest(&t.env, &[(t.oracle.clone(), 2_000)]);
+        let (root3, claims3) =
+            build_manifest(&t.env, &[(t.admin.clone(), 3_000), (t.oracle.clone(), 1_500)]);
+
+        // Post all three cycles.
+        t.client().post_cycle_root(&1, &root1, &1_000);
+        t.client().post_cycle_root(&2, &root2, &2_000);
+        t.client().post_cycle_root(&3, &root3, &4_500);
+
+        // Verify each cycle has its own root and total.
+        let info1 = t.client().get_cycle_info(&1).unwrap();
+        let info2 = t.client().get_cycle_info(&2).unwrap();
+        let info3 = t.client().get_cycle_info(&3).unwrap();
+
+        assert_eq!(info1.root, root1);
+        assert_eq!(info1.total_amount, 1_000);
+        assert_eq!(info2.root, root2);
+        assert_eq!(info2.total_amount, 2_000);
+        assert_eq!(info3.root, root3);
+        assert_eq!(info3.total_amount, 4_500);
+
+        // Roots must be distinct (not aliasing due to missing cycle id).
+        assert_ne!(info1.root, info2.root);
+        assert_ne!(info2.root, info3.root);
+        assert_ne!(info1.root, info3.root);
+
+        // Open the challenge window and claim from each cycle.
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Claim in cycle 1: admin gets 1_000.
+        t.client()
+            .credit_claim(&t.admin, &1, &1_000, proof_for(&claims1, &t.admin));
+        assert!(t.client().has_claimed(&1, &t.admin));
+        assert!(!t.client().has_claimed(&1, &t.oracle)); // oracle hasn't claimed in cycle 1
+
+        // Claim in cycle 2: oracle gets 2_000.
+        t.client()
+            .credit_claim(&t.oracle, &2, &2_000, proof_for(&claims2, &t.oracle));
+        assert!(t.client().has_claimed(&2, &t.oracle));
+        assert!(!t.client().has_claimed(&2, &t.admin)); // admin hasn't claimed in cycle 2
+
+        // Claim in cycle 3: both admin and oracle claim.
+        t.client()
+            .credit_claim(&t.admin, &3, &3_000, proof_for(&claims3, &t.admin));
+        t.client()
+            .credit_claim(&t.oracle, &3, &1_500, proof_for(&claims3, &t.oracle));
+        assert!(t.client().has_claimed(&3, &t.admin));
+        assert!(t.client().has_claimed(&3, &t.oracle));
+
+        // Verify has_claimed is per (cycle, contributor) and doesn't leak.
+        // Admin claimed in cycle 1 and 3, but not 2.
+        assert!(t.client().has_claimed(&1, &t.admin));
+        assert!(!t.client().has_claimed(&2, &t.admin));
+        assert!(t.client().has_claimed(&3, &t.admin));
+
+        // Oracle claimed in cycle 2 and 3, but not 1.
+        assert!(!t.client().has_claimed(&1, &t.oracle));
+        assert!(t.client().has_claimed(&2, &t.oracle));
+        assert!(t.client().has_claimed(&3, &t.oracle));
+
+        // Total balance reflects all claims across all cycles.
+        assert_eq!(t.client().get_balance(&t.admin), 1_000 + 3_000); // cycles 1 and 3
+        assert_eq!(t.client().get_balance(&t.oracle), 2_000 + 1_500); // cycles 2 and 3
+
+        // Withdraw from admin: only their balance is affected, cycle 2 stays intact.
+        t.client().withdraw(&t.admin);
+        assert_eq!(t.client().get_balance(&t.admin), 0);
+        assert_eq!(t.client().get_balance(&t.oracle), 2_000 + 1_500);
+        assert_eq!(t.token_balance(&t.admin), 1_000 + 3_000);
+
+        // Can still claim from cycles we haven't touched (and double-claim is blocked).
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &1_000, proof_for(&claims1, &t.admin)),
+            Err(Ok(SplitStreamError::AlreadyClaimed))
+        );
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.oracle, &2, &2_000, proof_for(&claims2, &t.oracle)),
+            Err(Ok(SplitStreamError::AlreadyClaimed))
+        );
+    }
+
+    /// Test that the per-cycle total cap (`CycleClaimedTotal` with cycle id)
+    /// is enforced independently per cycle. Each cycle has its own cap derived
+    /// from `total_amount`.
+    #[test]
+    fn per_cycle_total_cap_is_enforced_independently() {
+        let t = setup();
+        fund_vault(&t, 100_000);
+
+        // Create manifests where multiple contributors exist but the cycle
+        // total is capped at a lower amount.
+        let (root1, claims1) =
+            build_manifest(&t.env, &[(t.admin.clone(), 500), (t.oracle.clone(), 500)]);
+        let (root2, claims2) =
+            build_manifest(&t.env, &[(t.admin.clone(), 300), (t.oracle.clone(), 300)]);
+
+        // Post cycle 1 with total cap at 800 (not enough for both to get full amounts).
+        t.client().post_cycle_root(&1, &root1, &800);
+        // Post cycle 2 with total cap at 400 (not enough for both to get full amounts).
+        t.client().post_cycle_root(&2, &root2, &400);
+
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // In cycle 1, the oracle's valid leaf is 500, which would exceed the
+        // remaining 300 in the cycle's cap.
+        t.client()
+            .credit_claim(&t.admin, &1, &500, proof_for(&claims1, &t.admin));
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.oracle, &1, &500, proof_for(&claims1, &t.oracle)),
+            Err(Ok(SplitStreamError::CycleTotalExceeded))
+        );
+
+        // Now cycle 1's total is at the cap of 800, but cycle 2 is independent.
+        // In cycle 2, the admin can claim 300 despite cycle 1 being at its cap.
+        t.client()
+            .credit_claim(&t.admin, &2, &300, proof_for(&claims2, &t.admin));
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.oracle, &2, &300, proof_for(&claims2, &t.oracle)),
+            Err(Ok(SplitStreamError::CycleTotalExceeded))
+        );
+
+        // Verify the independent totals were tracked.
+        // Cycle 1: 500 (oracle's 500 claim was rejected by the cap)
+        // Cycle 2: 300 (under cap of 400)
+        assert_eq!(t.client().get_balance(&t.admin), 500 + 300); // both cycles
+        assert_eq!(t.client().get_balance(&t.oracle), 0);
+    }
+}
+
 mod liabilities {
     use super::*;
     use crate::storage;
@@ -2529,6 +2861,8 @@ mod cycle_root_and_ttl {
 
         let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
         client.configure_fixed_shares(&shares);
+        assert!(ttl() >= INSTANCE_TTL_LEDGERS);
+        client.set_dust_sink(&Some(t.oracle.clone()));
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
         client.distribute_fixed(&t.oracle, &100);
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
